@@ -1,0 +1,56 @@
+name: Sync upstream source
+
+on:
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: upstream-source-sync
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: ${{ github.event.repository.private == false && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Sync a single source branch without executing it
+        shell: bash
+        env:
+          MIRROR_SSH_KEY: ${{ secrets.MIRROR_SSH_KEY }}
+          MIRROR_TARGET: ${{ secrets.MIRROR_TARGET }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ -z "$MIRROR_SSH_KEY" || ! "$MIRROR_TARGET" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::The repository-scoped mirror settings are missing."
+            exit 1
+          fi
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          printf '%s\n' "$MIRROR_SSH_KEY" > "$work/key"
+          unset MIRROR_SSH_KEY
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$work/known_hosts"
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+          export GIT_SSH_COMMAND="ssh -F /dev/null -i $work/key -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$work/known_hosts -o GlobalKnownHostsFile=/dev/null -o HostKeyAlgorithms=ssh-ed25519 -o ConnectTimeout=10"
+          cd "$work"
+          target="git@github.com:${MIRROR_TARGET}.git"
+          ref=refs/heads/upstream/main
+          if ! git init -q --bare >job.log 2>&1 ||
+             ! git -c protocol.file.allow=never fetch --no-tags --no-recurse-submodules https://github.com/dannbleeker/mindmap-studio.git refs/heads/main:refs/heads/incoming >>job.log 2>&1; then
+            echo "::error::Could not fetch upstream. The private copy was not changed."
+            exit 1
+          fi
+          incoming="$(git rev-parse --verify refs/heads/incoming)"
+          if ! git -c core.hooksPath=/dev/null push --no-verify "$target" "refs/heads/incoming:$ref" >>job.log 2>&1; then
+            echo "::error::The private push was refused. Check the key, repository settings, or upstream history."
+            exit 1
+          fi
+          if ! verified="$(git ls-remote "$target" "$ref" 2>>job.log)" ||
+             [[ "$verified" != "$incoming"$'\t'"$ref" ]]; then
+            echo "::error::Could not verify the published branch tip."
+            exit 1
+          fi
+          echo 'Verified: the private branch matches the fetched upstream tip.'
